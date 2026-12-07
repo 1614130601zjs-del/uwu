@@ -1,0 +1,99 @@
+name: Unpack uploaded ZIP
+
+on:
+  push:
+    paths:
+      - "incoming/*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unzip-upload
+  cancel-in-progress: false
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find uploaded ZIP
+        id: archive
+        shell: bash
+        run: |
+          FILE="$(find incoming -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+          if [ -z "$FILE" ]; then
+            echo "No ZIP found in incoming/"
+            exit 1
+          fi
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "Using $FILE"
+
+      - name: Safely extract archive
+        env:
+          ZIP_FILE: ${{ steps.archive.outputs.file }}
+        run: |
+          python3 - <<'PY'
+          import os, stat, zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path(os.environ["ZIP_FILE"])
+          target = Path("source")
+          staging = Path(".unpack-staging")
+          if staging.exists():
+              import shutil
+              shutil.rmtree(staging)
+          staging.mkdir()
+
+          with zipfile.ZipFile(archive) as z:
+              members = [i for i in z.infolist() if not i.is_dir()]
+              if len(members) > 5000:
+                  raise SystemExit("Archive contains too many files")
+              total = sum(i.file_size for i in members)
+              if total > 200 * 1024 * 1024:
+                  raise SystemExit("Expanded archive exceeds 200 MiB limit")
+
+              # Strip one common top-level directory when the ZIP has one.
+              roots = {PurePosixPath(i.filename).parts[0] for i in members if PurePosixPath(i.filename).parts}
+              strip_root = len(roots) == 1 and all(len(PurePosixPath(i.filename).parts) > 1 for i in members)
+
+              for info in members:
+                  raw = info.filename.replace("\\", "/")
+                  p = PurePosixPath(raw)
+                  if p.is_absolute() or any(part in ("", ".", "..") for part in p.parts):
+                      raise SystemExit(f"Unsafe archive path: {info.filename}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symlink entries are not allowed: {info.filename}")
+                  parts = p.parts[1:] if strip_root else p.parts
+                  if not parts:
+                      continue
+                  dest = staging.joinpath(*parts)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(info) as src, dest.open("wb") as out:
+                      while chunk := src.read(1024 * 1024):
+                          out.write(chunk)
+
+          if target.exists():
+              import shutil
+              shutil.rmtree(target)
+          staging.rename(target)
+          print(f"Extracted {len(members)} files into {target}/")
+          PY
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A source
+          if git diff --cached --quiet; then
+            echo "No extracted-file changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: unpack uploaded ZIP"
+          git push

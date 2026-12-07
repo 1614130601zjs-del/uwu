@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "incoming/*.zip"
+      - ".github/workflows/unzip.yml"
   workflow_dispatch:
 
 permissions:
